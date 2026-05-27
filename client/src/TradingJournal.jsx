@@ -11,8 +11,8 @@ const TABS = [
   { id: "dashboard", label: "대시보드", icon: "◈" },
   { id: "trades", label: "매매일지", icon: "◎" },
   { id: "ai", label: "AI 입력", icon: "✦" },
+  { id: "calculator", label: "계산기", icon: "🧮" },
   { id: "review", label: "복기노트", icon: "◇" },
-  { id: "risk", label: "리스크", icon: "△" },
   { id: "report", label: "성과분석", icon: "▣" },
   { id: "settings", label: "설정", icon: "⚙" },
 ];
@@ -208,10 +208,12 @@ export default function TradingJournal() {
                 }}
               />
             )}
+            {tab === "calculator" && (
+              <CalculatorTab settings={settings} onSaveTrade={handleAddTrade} />
+            )}
             {tab === "review" && (
               <ReviewTab trades={trades} onReview={setReviewTrade} />
             )}
-            {tab === "risk" && <RiskTab trades={trades} settings={settings} stats={stats} />}
             {tab === "report" && <ReportTab trades={trades} stats={stats} />}
             {tab === "settings" && (
               <SettingsTab
@@ -764,63 +766,398 @@ function ReviewTab({ trades, onReview }) {
 }
 
 // ============================================================================
-// 리스크 탭
+// 계산기 탭 (리스크 비율 고정 / 추세추종)
 // ============================================================================
-function RiskTab({ trades, settings, stats }) {
-  const totalExposure = stats.totalBuy;
-  const riskBudget = stats.stopBudgetKRW;
-  const usedRisk = stats.holding.reduce((s, t) => {
-    if (!t.stopLossPerShare || !t.shares) return s;
-    const rate = t.currency === "USD" ? (t.exchangeRate || settings.exchangeRate) : 1;
-    return s + (t.stopLossPerShare * t.shares * rate);
-  }, 0);
+function CalculatorTab({ settings, onSaveTrade }) {
+  // 입력 상태
+  const [capital, setCapital] = useState(settings.totalAsset || 0);
+  const [capitalEdited, setCapitalEdited] = useState(false);
+  const [riskPct, setRiskPct] = useState(1.5); // %
+  const [exchangeRate, setExchangeRate] = useState(settings.exchangeRate || 1400);
+  const [maxWeightPct, setMaxWeightPct] = useState((settings.maxWeight || 0.2) * 100);
+
+  const [symbolInput, setSymbolInput] = useState("");
+  const [currency, setCurrency] = useState("USD");
+  const [pricePerShare, setPricePerShare] = useState(0);
+  const [adrPct, setAdrPct] = useState(0); // %
+
+  // 종목 조회 상태
+  const [quoteLoading, setQuoteLoading] = useState(false);
+  const [quoteError, setQuoteError] = useState(null);
+  const [quoteInfo, setQuoteInfo] = useState(null);
+
+  // 설정값이 바뀌면 자동 동기화 (단, 사용자가 직접 수정한 적 없다면)
+  useEffect(() => {
+    if (!capitalEdited) setCapital(settings.totalAsset || 0);
+    setExchangeRate(settings.exchangeRate || 1400);
+    setMaxWeightPct((settings.maxWeight || 0.2) * 100);
+  }, [settings, capitalEdited]);
+
+  const handleQuoteFetch = useCallback(async () => {
+    const q = symbolInput.trim();
+    if (!q) {
+      setQuoteError("종목명 또는 티커를 입력하세요.");
+      return;
+    }
+    setQuoteLoading(true);
+    setQuoteError(null);
+    setQuoteInfo(null);
+    try {
+      const data = await api.quote(q);
+      setQuoteInfo(data);
+      setCurrency(data.currency || "USD");
+      if (data.currentPrice != null) setPricePerShare(data.currentPrice);
+      if (data.adrPercent != null) setAdrPct(data.adrPercent);
+    } catch (e) {
+      setQuoteError(e.message);
+    } finally {
+      setQuoteLoading(false);
+    }
+  }, [symbolInput]);
+
+  // ====== 계산 ======
+  const calc = useMemo(() => {
+    const cap = Number(capital) || 0;
+    const riskRatio = (Number(riskPct) || 0) / 100;
+    const adr = (Number(adrPct) || 0) / 100;
+    const price = Number(pricePerShare) || 0;
+    const fx = Number(exchangeRate) || 1400;
+    const maxW = (Number(maxWeightPct) || 0) / 100;
+
+    // 매매자금 양 통화 환산
+    const capitalKRW = cap;
+    const capitalUSD = cap / fx;
+    const showCapital = currency === "USD" ? capitalUSD : capitalKRW;
+    const showCapitalOther = currency === "USD" ? capitalKRW : capitalUSD;
+
+    // 손절 예산
+    const riskBudgetKRW = cap * riskRatio;
+    const riskBudgetUSD = riskBudgetKRW / fx;
+    const showRisk = currency === "USD" ? riskBudgetUSD : riskBudgetKRW;
+    const showRiskOther = currency === "USD" ? riskBudgetKRW : riskBudgetUSD;
+
+    // 매매 대상
+    const priceOther = currency === "USD" ? price * fx : price / fx; // 다른 통화 환산
+    const stopLossPrice = price * (1 - adr);
+    const stopLossPerShare = price - stopLossPrice; // = price * adr
+
+    // 매매 주 수 = 손절 예산(같은 통화) / 주당 손실
+    const shares = stopLossPerShare > 0 ? Math.floor(showRisk / stopLossPerShare) : 0;
+
+    // 매수 총액
+    const totalBuy = shares * price; // 종목 통화 기준
+    const totalBuyKRW = currency === "USD" ? totalBuy * fx : totalBuy;
+    const totalBuyOther = currency === "USD" ? totalBuyKRW : totalBuy / fx;
+
+    // ADR 목표
+    const target1ADR = price * (1 + adr);
+    const target3ADR = price * (1 + 3 * adr);
+
+    // 자산 중 비중 (KRW 기준)
+    const weight = cap > 0 ? totalBuyKRW / cap : 0;
+
+    // 최대 비중 초과 체크
+    const overMaxWeight = weight > maxW;
+    // 최대 비중 도달 시 추가 매수 가능액 (0이면 이미 초과)
+    const maxAllowedTotalBuy = cap * maxW; // KRW
+    const remainingCapacity = Math.max(0, maxAllowedTotalBuy - totalBuyKRW);
+
+    return {
+      capital: showCapital,
+      capitalOther: showCapitalOther,
+      riskBudget: showRisk,
+      riskBudgetOther: showRiskOther,
+      price,
+      priceOther,
+      stopLossPrice,
+      stopLossPerShare,
+      shares,
+      totalBuy,
+      totalBuyOther,
+      totalBuyKRW,
+      target1ADR,
+      target3ADR,
+      weight,
+      maxW,
+      overMaxWeight,
+      remainingCapacity,
+    };
+  }, [capital, riskPct, adrPct, pricePerShare, currency, exchangeRate, maxWeightPct]);
+
+  const handleSaveAsTrade = async () => {
+    if (!symbolInput.trim() || calc.shares <= 0) {
+      alert("종목명과 유효한 계산 결과가 필요합니다.");
+      return;
+    }
+    if (!confirm(`'${quoteInfo?.name || symbolInput}'을(를) ${calc.shares}주 매수 거래로 매매일지에 추가하시겠습니까?`)) return;
+
+    await onSaveTrade({
+      date: new Date().toISOString().slice(0, 10),
+      name: quoteInfo?.name || symbolInput.trim(),
+      currency,
+      buyPrice: calc.price,
+      shares: calc.shares,
+      totalBuy: Math.round(calc.totalBuyKRW),
+      stopLossPrice: +calc.stopLossPrice.toFixed(currency === "USD" ? 2 : 0),
+      stopLossPerShare: +calc.stopLossPerShare.toFixed(currency === "USD" ? 4 : 2),
+      adr: +(adrPct / 100).toFixed(6),
+      target3adr: +calc.target3ADR.toFixed(currency === "USD" ? 2 : 0),
+      weight: +calc.weight.toFixed(6),
+      exchangeRate: currency === "USD" ? Number(exchangeRate) : null,
+      strategy: "추세추종",
+      sold: false,
+      source: "calculator",
+    });
+  };
+
+  // 통화별 포맷팅 헬퍼
+  const symKRW = "₩";
+  const symUSD = "$";
+  const primarySymbol = currency === "USD" ? symUSD : symKRW;
+  const secondarySymbol = currency === "USD" ? symKRW : symUSD;
+  const priceDec = currency === "USD" ? 2 : 0;
+  const secondaryDec = currency === "USD" ? 0 : 2;
 
   return (
-    <section className="card section-card">
-      <h2 className="section-title">리스크 관리</h2>
-      <div className="kpi-grid">
-        <KpiCard label="총 익스포저" value={`₩${fmt(totalExposure)}`} sub={pct(stats.investRatio)} accent="#8b5cf6" />
-        <KpiCard label="손절 예산" value={`₩${fmt(riskBudget)}`} sub={`자산 ${pct(settings.targetRisk)}`} accent="#f59e0b" />
-        <KpiCard label="사용 리스크" value={`₩${fmt(usedRisk)}`} sub={`예산의 ${pct(riskBudget > 0 ? usedRisk / riskBudget : 0)}`} accent={usedRisk > riskBudget ? "#ef4444" : "#10b981"} />
-        <KpiCard label="최대 비중 제한" value={pct(settings.maxWeight)} sub="종목당" accent="#06b6d4" />
-      </div>
-
-      <h3 className="section-title" style={{ marginTop: 24 }}>종목별 리스크</h3>
-      {stats.holding.length === 0 ? (
-        <p className="muted">보유 종목이 없습니다.</p>
-      ) : (
-        <div className="table-wrap">
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>종목</th>
-                <th>매수가</th>
-                <th>손절가</th>
-                <th>주당 손실</th>
-                <th>총 리스크</th>
-                <th>비중</th>
-              </tr>
-            </thead>
-            <tbody>
-              {stats.holding.map((t) => {
-                const rate = t.currency === "USD" ? (t.exchangeRate || settings.exchangeRate) : 1;
-                const totalRisk = (t.stopLossPerShare || 0) * (t.shares || 0) * rate;
-                return (
-                  <tr key={t.id}>
-                    <td><strong>{t.name}</strong></td>
-                    <td>{fmt(t.buyPrice, t.currency === "USD" ? 2 : 0)}</td>
-                    <td>{fmt(t.stopLossPrice, t.currency === "USD" ? 2 : 0)}</td>
-                    <td>{fmt(t.stopLossPerShare, t.currency === "USD" ? 2 : 0)}</td>
-                    <td className="neg">₩{fmt(totalRisk)}</td>
-                    <td>{pct(t.weight)}</td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+    <div className="calc-tab">
+      <section className="card section-card">
+        <div className="calc-header">
+          <h2 className="section-title">🧮 매매 사이즈 계산기</h2>
+          <span className="calc-badge">리스크 비율 고정 (추세추종)</span>
         </div>
-      )}
-    </section>
+        <p className="muted small" style={{ marginBottom: 20 }}>
+          매매자금과 목표 손절 리스크 비율을 기준으로 매수 주 수를 자동 계산합니다.
+          종목명을 입력하면 ADR과 현재가가 Yahoo Finance에서 자동으로 채워집니다.
+        </p>
+
+        <div className="calc-grid">
+          {/* ============== 좌측: 입력 ============== */}
+          <div className="calc-inputs">
+            <div className="calc-section">
+              <h3 className="calc-section-title">매매자금</h3>
+              <div className="calc-row">
+                <label>매매자금 (KRW)</label>
+                <input
+                  className="input"
+                  type="number"
+                  value={capital}
+                  onChange={(e) => { setCapital(e.target.value); setCapitalEdited(true); }}
+                  placeholder="설정값에서 자동 로드"
+                />
+              </div>
+              <div className="calc-row">
+                <label>리스크 비율 (%)</label>
+                <input
+                  className="input"
+                  type="number"
+                  step="0.01"
+                  value={riskPct}
+                  onChange={(e) => setRiskPct(e.target.value)}
+                />
+              </div>
+              <div className="calc-row-2col">
+                <div>
+                  <label>환율 (USD→KRW)</label>
+                  <input
+                    className="input"
+                    type="number"
+                    step="0.01"
+                    value={exchangeRate}
+                    onChange={(e) => setExchangeRate(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label>최대 비중 (%)</label>
+                  <input
+                    className="input"
+                    type="number"
+                    step="0.1"
+                    value={maxWeightPct}
+                    onChange={(e) => setMaxWeightPct(e.target.value)}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="calc-section">
+              <h3 className="calc-section-title">매매 대상</h3>
+              <div className="calc-row">
+                <label>종목명 / 티커</label>
+                <div className="quote-input-row">
+                  <input
+                    className="input"
+                    type="text"
+                    value={symbolInput}
+                    onChange={(e) => setSymbolInput(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === "Enter") handleQuoteFetch(); }}
+                    placeholder="예: 테슬라 / TSLA / 005930 / 삼성전자"
+                  />
+                  <button
+                    className="btn btn-primary"
+                    onClick={handleQuoteFetch}
+                    disabled={quoteLoading}
+                    style={{ whiteSpace: "nowrap" }}
+                  >
+                    {quoteLoading ? "조회 중..." : "🔍 조회"}
+                  </button>
+                </div>
+                {quoteError && <div className="quote-msg quote-error">⚠ {quoteError}</div>}
+                {quoteInfo && (
+                  <div className="quote-msg quote-success">
+                    ✓ <strong>{quoteInfo.name}</strong> ({quoteInfo.symbol}) ·
+                    현재가 {primarySymbol}{fmt(quoteInfo.currentPrice, quoteInfo.currency === "USD" ? 2 : 0)} ·
+                    ADR {quoteInfo.adrPercent}% ({quoteInfo.daysUsed}일 기준)
+                  </div>
+                )}
+              </div>
+
+              <div className="calc-row-2col">
+                <div>
+                  <label>통화</label>
+                  <select className="input" value={currency} onChange={(e) => setCurrency(e.target.value)}>
+                    <option value="USD">USD ($)</option>
+                    <option value="KRW">KRW (₩)</option>
+                  </select>
+                </div>
+                <div>
+                  <label>주당가격 ({primarySymbol})</label>
+                  <input
+                    className="input"
+                    type="number"
+                    step="any"
+                    value={pricePerShare}
+                    onChange={(e) => setPricePerShare(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="calc-row">
+                <label>
+                  ADR (%) {quoteInfo?.adrPercent != null && (
+                    <span className="muted small">· 자동: {quoteInfo.adrPercent}%</span>
+                  )}
+                </label>
+                <input
+                  className="input"
+                  type="number"
+                  step="0.01"
+                  value={adrPct}
+                  onChange={(e) => setAdrPct(e.target.value)}
+                  placeholder="예: 3.82"
+                />
+              </div>
+            </div>
+
+            <div className="calc-actions">
+              <button
+                className="btn btn-primary"
+                onClick={handleSaveAsTrade}
+                disabled={!symbolInput.trim() || calc.shares <= 0}
+              >
+                ＋ 매매일지에 추가
+              </button>
+            </div>
+          </div>
+
+          {/* ============== 우측: 결과 (스프레드시트 스타일) ============== */}
+          <div className="calc-results">
+            <table className="calc-table">
+              <colgroup>
+                <col style={{ width: "44%" }} />
+                <col style={{ width: "28%" }} />
+                <col style={{ width: "28%" }} />
+              </colgroup>
+              <tbody>
+                <tr className="calc-section-row">
+                  <td colSpan={3}>매매자금</td>
+                </tr>
+                <tr>
+                  <td>매매자금</td>
+                  <td className="calc-cell-primary">{primarySymbol}{fmt(calc.capital, priceDec)}</td>
+                  <td className="calc-cell-secondary">{secondarySymbol}{fmt(calc.capitalOther, secondaryDec)}</td>
+                </tr>
+                <tr>
+                  <td>{Number(riskPct).toFixed(2)}%</td>
+                  <td className="calc-cell-primary">{primarySymbol}{fmt(calc.riskBudget, priceDec)}</td>
+                  <td className="calc-cell-secondary">{secondarySymbol}{fmt(calc.riskBudgetOther, secondaryDec)}</td>
+                </tr>
+
+                <tr className="calc-section-row">
+                  <td colSpan={3}>매매 대상</td>
+                </tr>
+                <tr>
+                  <td>주당가격</td>
+                  <td className="calc-cell-primary">{primarySymbol}{fmt(calc.price, priceDec)}</td>
+                  <td className="calc-cell-secondary">{secondarySymbol}{fmt(calc.priceOther, secondaryDec)}</td>
+                </tr>
+                <tr>
+                  <td>ADR</td>
+                  <td className="calc-cell-primary">{Number(adrPct).toFixed(2)}%</td>
+                  <td></td>
+                </tr>
+                <tr>
+                  <td>손절가</td>
+                  <td className="calc-cell-primary neg">{primarySymbol}{fmt(calc.stopLossPrice, priceDec)}</td>
+                  <td></td>
+                </tr>
+                <tr>
+                  <td>주당 최대 손절</td>
+                  <td className="calc-cell-primary neg">{primarySymbol}{fmt(calc.stopLossPerShare, currency === "USD" ? 2 : 0)}</td>
+                  <td></td>
+                </tr>
+                <tr className="calc-highlight-row">
+                  <td><strong>매매 주 수</strong></td>
+                  <td className="calc-cell-primary"><strong>{fmt(calc.shares)} 주</strong></td>
+                  <td></td>
+                </tr>
+                <tr className="calc-highlight-row">
+                  <td><strong>매수 총액</strong></td>
+                  <td className="calc-cell-primary"><strong>{primarySymbol}{fmt(calc.totalBuy, priceDec)}</strong></td>
+                  <td className="calc-cell-secondary"><strong>{secondarySymbol}{fmt(calc.totalBuyOther, secondaryDec)}</strong></td>
+                </tr>
+                <tr>
+                  <td>1ADR 목표</td>
+                  <td className="calc-cell-primary pos">{primarySymbol}{fmt(calc.target1ADR, priceDec)}</td>
+                  <td></td>
+                </tr>
+                <tr>
+                  <td>3ADR 목표</td>
+                  <td className="calc-cell-primary pos">{primarySymbol}{fmt(calc.target3ADR, priceDec)}</td>
+                  <td></td>
+                </tr>
+                <tr>
+                  <td>자산 중 비중</td>
+                  <td className={`calc-cell-primary ${calc.overMaxWeight ? "neg" : ""}`}>
+                    {pct(calc.weight)}
+                  </td>
+                  <td></td>
+                </tr>
+                <tr>
+                  <td>최대 비중</td>
+                  <td className="calc-cell-primary">{pct(calc.maxW)}</td>
+                  <td className="calc-cell-secondary">
+                    {calc.overMaxWeight
+                      ? <span className="neg">⚠ 초과</span>
+                      : <span className="muted small">여유 ₩{fmt(calc.remainingCapacity)}</span>}
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+
+            {calc.shares <= 0 && pricePerShare > 0 && adrPct > 0 && (
+              <div className="alert alert-warn small" style={{ marginTop: 12 }}>
+                ⚠ 손절 예산보다 주당 손절액이 크거나 입력값이 부족합니다. 매수 주 수를 계산할 수 없습니다.
+              </div>
+            )}
+            {calc.overMaxWeight && (
+              <div className="alert alert-warn small" style={{ marginTop: 12 }}>
+                ⚠ 종목당 최대 비중({pct(calc.maxW)})을 초과합니다. 주 수를 줄이거나 자금을 늘리세요.
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+    </div>
   );
 }
 
@@ -1475,6 +1812,109 @@ input, select, textarea, button { font-family: inherit; }
   animation: spin 0.8s linear infinite;
   margin: 0 auto 12px;
 }
+
+/* 계산기 */
+.calc-tab { animation: fadeUp 0.4s ease both; }
+.calc-header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 6px; }
+.calc-badge {
+  display: inline-block;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, rgba(139,92,246,0.15), rgba(236,72,153,0.15));
+  border: 1px solid rgba(139,92,246,0.3);
+  color: #a78bfa;
+  font-size: 12px;
+  font-weight: 700;
+}
+.calc-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 20px;
+}
+@media (max-width: 1000px) { .calc-grid { grid-template-columns: 1fr; } }
+
+.calc-section {
+  background: rgba(15,23,42,0.4);
+  border: 1px solid rgba(148,163,184,0.08);
+  border-radius: 12px;
+  padding: 16px;
+  margin-bottom: 14px;
+}
+.calc-section-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: #60a5fa;
+  margin-bottom: 14px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid rgba(96,165,250,0.15);
+  display: flex; align-items: center; gap: 6px;
+}
+.calc-row { margin-bottom: 12px; }
+.calc-row label, .calc-row-2col label {
+  display: block;
+  font-size: 12px;
+  color: #94a3b8;
+  margin-bottom: 6px;
+  font-weight: 600;
+}
+.calc-row-2col {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.quote-input-row { display: flex; gap: 8px; }
+.quote-input-row .input { flex: 1; }
+.quote-msg {
+  margin-top: 8px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.quote-error { background: rgba(239,68,68,0.1); border: 1px solid rgba(239,68,68,0.25); color: #f87171; }
+.quote-success { background: rgba(16,185,129,0.1); border: 1px solid rgba(16,185,129,0.25); color: #34d399; }
+
+.calc-actions { margin-top: 8px; }
+
+.calc-results {
+  background: linear-gradient(135deg, rgba(30,41,59,0.5), rgba(15,23,42,0.7));
+  border: 1px solid rgba(148,163,184,0.1);
+  border-radius: 12px;
+  padding: 16px;
+  height: fit-content;
+}
+.calc-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.calc-table tr { transition: background 0.15s; }
+.calc-table tbody tr:hover { background: rgba(96,165,250,0.04); }
+.calc-table td {
+  padding: 10px 12px;
+  border-bottom: 1px solid rgba(148,163,184,0.06);
+  color: #cbd5e1;
+}
+.calc-table td:first-child { color: #94a3b8; font-weight: 500; }
+.calc-cell-primary { text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; color: #e2e8f0; }
+.calc-cell-secondary { text-align: right; font-variant-numeric: tabular-nums; color: #64748b; font-size: 12px; }
+.calc-section-row td {
+  background: rgba(59,130,246,0.08);
+  color: #60a5fa !important;
+  font-weight: 700;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  padding: 8px 12px;
+}
+.calc-highlight-row td {
+  background: rgba(245,158,11,0.06);
+  border-top: 1px solid rgba(245,158,11,0.2);
+  border-bottom: 1px solid rgba(245,158,11,0.2);
+}
+.calc-highlight-row .calc-cell-primary { color: #fbbf24; }
 
 /* 토스트 */
 .toast {

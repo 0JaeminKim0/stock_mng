@@ -6,6 +6,7 @@ import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { pool, initDb, rowToTrade, rowToSettings } from './db.js';
 import { extractTradesFromImage } from './llm.js';
+import { getQuoteWithADR, resolveSymbol } from './quotes.js';
 
 dotenv.config();
 
@@ -262,6 +263,31 @@ app.post('/api/ai/analyze-screenshot', requireDb, upload.single('screenshot'), a
   } catch (e) {
     console.error('AI 분석 오류:', e);
     res.status(500).json({ error: e.message });
+  }
+});
+
+// ============== 종목 시세 + ADR 자동 계산 ==============
+// 5분 캐시 (Yahoo 호출 줄이기)
+const quoteCache = new Map();
+const QUOTE_TTL = 5 * 60 * 1000;
+
+app.get('/api/quote', async (req, res) => {
+  try {
+    const q = req.query.q;
+    if (!q) return res.status(400).json({ error: '종목명 또는 티커가 필요합니다.' });
+
+    const cacheKey = String(q).trim().toLowerCase();
+    const cached = quoteCache.get(cacheKey);
+    if (cached && Date.now() - cached.t < QUOTE_TTL) {
+      return res.json({ ...cached.data, cached: true });
+    }
+
+    const data = await getQuoteWithADR(q);
+    quoteCache.set(cacheKey, { t: Date.now(), data });
+    res.json(data);
+  } catch (e) {
+    console.error('/api/quote error:', e.message);
+    res.status(404).json({ error: e.message });
   }
 });
 

@@ -31,6 +31,9 @@ export const api = {
   deleteTrade: (id) => req(`/trades/${id}`, { method: 'DELETE' }),
   clearAllTrades: () => req('/trades/clear-all', { method: 'POST' }),
 
+  // 종목 시세 + ADR 자동 계산
+  quote: (q) => req(`/quote?q=${encodeURIComponent(q)}`),
+
   // AI 스크린샷 분석
   analyzeScreenshot: async (file, { hint = '', autoSave = true } = {}) => {
     const form = new FormData();
