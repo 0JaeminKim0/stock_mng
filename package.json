@@ -1,0 +1,33 @@
+{
+  "name": "to1000-trading-journal",
+  "version": "1.0.0",
+  "description": "AI 기반 매매일지 - Railway 배포용",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev:server": "node --watch server/index.js",
+    "dev:client": "vite",
+    "dev": "concurrently \"npm:dev:server\" \"npm:dev:client\"",
+    "build": "vite build",
+    "start": "node server/index.js",
+    "postinstall": "echo 'Install complete'"
+  },
+  "dependencies": {
+    "express": "^4.21.1",
+    "pg": "^8.13.1",
+    "multer": "^1.4.5-lts.1",
+    "openai": "^4.73.0",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5"
+  },
+  "devDependencies": {
+    "vite": "^5.4.10",
+    "@vitejs/plugin-react": "^4.3.3",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "recharts": "^2.13.3",
+    "concurrently": "^9.1.0"
+  }
+}
